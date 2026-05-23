@@ -1,0 +1,100 @@
+name: TradingAgents Deep Analysis (repository_dispatch)
+
+on:
+  repository_dispatch:
+    types: [tradingagents_deep_analysis]
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: Run deep analysis + callback
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TRADINGAGENTS_CALLBACK_SECRET: ${{ secrets.TRADINGAGENTS_CALLBACK_SECRET }}
+          TRADINGAGENTS_LLM_PROVIDER: deepseek
+          TRADINGAGENTS_DEEP_THINK_LLM: deepseek-v4-pro
+          TRADINGAGENTS_QUICK_THINK_LLM: deepseek-v4-flash
+          TRADINGAGENTS_OUTPUT_LANGUAGE: Chinese
+          TRADINGAGENTS_MAX_DEBATE_ROUNDS: "1"
+          TRADINGAGENTS_MAX_RISK_ROUNDS: "1"
+        run: |
+          python - << 'PY'
+          import base64
+          import hashlib
+          import hmac
+          import json
+          import os
+          import traceback
+          import urllib.request
+
+          from tradingagents.default_config import DEFAULT_CONFIG
+          from tradingagents.graph.trading_graph import TradingAgentsGraph
+          from tradingagents.deep_analysis_service import _build_report_markdown, _json_bytes, _short_summary
+
+          def post_callback(url: str, secret: str, payload: dict) -> None:
+              body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+              sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+              req = urllib.request.Request(
+                  url,
+                  data=body,
+                  method="POST",
+                  headers={
+                      "content-type": "application/json; charset=utf-8",
+                      "x-ta-signature": sig,
+                      "x-ta-signature-alg": "hmac-sha256",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  resp.read()
+
+          event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+          with open(event_path, "r", encoding="utf-8") as f:
+              event = json.load(f)
+
+          cp = (event.get("client_payload") or {}) if isinstance(event, dict) else {}
+          request_id = str(cp.get("request_id") or "").strip()
+          ticker = str(cp.get("ticker") or "").strip()
+          trade_date = str(cp.get("trade_date") or "").strip()
+          callback_url = str(cp.get("callback_url") or "").strip()
+          callback_secret = (os.environ.get("TRADINGAGENTS_CALLBACK_SECRET") or "").strip()
+
+          if not request_id or not ticker or not trade_date or not callback_url or not callback_secret:
+              raise SystemExit("Missing required payload fields (request_id/ticker/trade_date/callback_url) or callback secret.")
+
+          job_id = f"gh_{os.environ.get('GITHUB_RUN_ID','')}".strip() or "gh"
+
+          try:
+              config = DEFAULT_CONFIG.copy()
+              ta = TradingAgentsGraph(debug=False, config=config)
+              final_state, rating = ta.propagate(ticker, trade_date, asset_type="stock")
+              report_md = _build_report_markdown(final_state, ticker, trade_date)
+              result = {
+                  "summary": _short_summary(final_state, rating, ticker, trade_date),
+                  "report": {
+                      "format": "markdown",
+                      "filename": f"{ticker}_{trade_date}_complete_report.md",
+                      "content_base64": base64.b64encode(report_md.encode("utf-8")).decode("ascii"),
+                  },
+                  "artifacts": {
+                      "final_state_json_base64": base64.b64encode(_json_bytes(final_state)).decode("ascii"),
+                  },
+              }
+              post_callback(callback_url, callback_secret, {"job_id": job_id, "request_id": request_id, "status": "completed", "result": result})
+          except Exception as e:
+              err = f"{e}\n\n{traceback.format_exc()}"
+              post_callback(callback_url, callback_secret, {"job_id": job_id, "request_id": request_id, "status": "failed", "error": err})
+              raise
+          PY
